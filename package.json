@@ -1,0 +1,30 @@
+{
+  "name": "antigravity-douyin",
+  "version": "1.0.0",
+  "description": "Douyin (抖音网页版) multimodal browsing, storyboard observation & offline Whisper skill for Google Antigravity and OpenAI Codex (adapted from LockyBee/dsh-douyin-agent).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "douyin-ag": "./scripts/douyin_ag.mjs"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "doctor": "node scripts/douyin_ag.mjs doctor"
+  },
+  "keywords": [
+    "antigravity",
+    "codex",
+    "douyin",
+    "agent-skill",
+    "playwright",
+    "whisper",
+    "storyboard"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jasperinharlan-hash/antigravity-douyin.git"
+  }
+}

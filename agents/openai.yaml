@@ -1,0 +1,7 @@
+interface:
+  display_name: "Antigravity Douyin Research Agent"
+  short_description: "Browse, search, visually observe, transcribe, and take notes on Douyin via dedicated Edge"
+  default_prompt: "Use $antigravity-douyin to browse Douyin, observe video storyboards/frames visually, transcribe audio, and save research notes."
+
+policy:
+  allow_implicit_invocation: true
