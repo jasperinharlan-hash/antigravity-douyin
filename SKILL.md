@@ -1,15 +1,16 @@
 ---
 name: antigravity-douyin
-description: "Browse, search, visually observe, transcribe audio, and take structured research notes on Douyin (抖音网页版) using a dedicated isolated Microsoft Edge browser. Dual-optimized for Antigravity and Codex without DSH. Use when the user asks to open Douyin, search Douyin videos, inspect video frames/storyboards, transcribe Douyin audio, or research Douyin content."
+description: "Watch and browse Douyin (抖音网页版) videos, search content, read and scroll comment sections, post user-directed comments, visually observe video storyboards/frames, transcribe audio, and take notes using a dedicated isolated Microsoft Edge browser. Dual-optimized for Antigravity and Codex without DSH. Use when the user asks to open Douyin, watch or browse Douyin videos, read or browse comments, post a comment, search videos, inspect video frames/storyboards, or transcribe Douyin audio."
 ---
 
-# Antigravity & Codex Douyin Research Agent (`antigravity-douyin`)
+# Antigravity & Codex Douyin Agent (`antigravity-douyin`)
 
-本技能基于 [`LockyBee/dsh-douyin-agent`](https://github.com/LockyBee/dsh-douyin-agent) 的 Playwright + Edge 引擎深度适配，彻底剥离了 DSH（大肥鱼）宿主依赖，并针对 **Antigravity** 与 **OpenAI Codex** 的多模态工作流做了专项优化：
+本技能基于 [`LockyBee/dsh-douyin-agent`](https://github.com/LockyBee/dsh-douyin-agent) 的 Playwright + Edge 引擎深度适配，彻底剥离了 DSH（大肥鱼）宿主依赖，并针对 **Antigravity** 与 **OpenAI Codex** 的多模态交互工作流做了专项优化：
 
-- **拼图分镜直出（省 65%+ 视觉 Token）**：`observe` 自动把采样帧拼成带编号分镜图（`storyboardPath`），并持久化各格高清原图到 `state/storyboards/<sampleId>/`。
+- **看视频 + 刷推荐流（`watch` / `next` / `observe`）**：支持直接打开抖音推荐流连续刷片、切视频、播控与带格编号分镜拼图采样（省 65%+ 视觉 Token）。
+- **刷评论区 + 发评论（`comments` / `comment`）**：支持自动展开当前视频评论区、滚动加载更多评论读取热评，并在用户明确指令下发表单条评论（底层复用上游 `CommentBrowser` 身份与作品核对机制）。
 - **跨进程无状态放大（`zoom`）**：后续随时在独立命令行中调 `zoom <sampleId> <cell>` 读取指定格原图。
-- **不打断播放**：已关闭 CLI 退出时的 `pauseForLimits()` 强制暂停，保证 `play` → `observe` → `listen` 连续流畅。
+- **不打断播放**：已关闭 CLI 退出时的 `pauseForLimits()` 强制暂停，保证 `play` → `observe` → `listen` → `comments` 连续流畅。
 - **离线 Whisper 听音识字（`listen`）**：直接复用本机缓存的 Whisper 模型（`small`/`base`/`tiny`）与 `ffmpeg` 转写当前视频对白，零额外联网模型下载。
 
 ---
@@ -39,7 +40,8 @@ node $CLI doctor
 node $CLI open
 node $CLI status
 
-# 2. 搜索、选片与播控
+# 2. 刷视频、搜索、选片与播控
+node $CLI watch 3 3
 node $CLI search "AI短剧 爆款分镜"
 node $CLI video 0
 node $CLI video "https://www.douyin.com/video/7000000000000000000"
@@ -48,12 +50,17 @@ node $CLI previous
 node $CLI play
 node $CLI pause
 
-# 3. 多模态视觉采样（分镜拼图 + 跨进程放大 + 截图）
+# 3. 刷评论区 & 发表评论
+node $CLI comments 20
+node $CLI comments 30 --scroll 3
+node $CLI comment "这个转场节奏太丝滑了！"
+
+# 4. 多模态视觉采样（分镜拼图 + 跨进程放大 + 截图）
 node $CLI observe 3
 node $CLI zoom <sampleId> 2
 node $CLI screenshot
 
-# 4. 离线语音转写 & 本地调研笔记 & 清理缓存
+# 5. 离线语音转写 & 本地笔记 & 清理缓存
 node $CLI listen 6
 node $CLI note-save "选题笔记..."
 node $CLI note-list "关键词"
@@ -76,11 +83,6 @@ node $CLI clean-cache
 
 ---
 
-## 🛡️ 强制安全准则与非目标 (Guardrails)
+## 📌 使用要点
 
-1. **人工登录与验证码接管铁律**：
-   - 当返回 `loginRequired: true`、`verificationRequired: true` 或 `actionRequired: "MANUAL_LOGIN_OR_CAPTCHA"` 时，**必须立即停止操作**，提示用户在弹出的专用 Edge 窗口中手动扫码登录或完成验证，**严禁**尝试绕过。
-2. **仅限只读浏览与调研（Explicit Non-Goals）**：
-   - 刻意移除了后台无人值守刷片、自动公开评论、点赞/关注/刷量及私信转发功能，切勿重新启用。
-3. **实事求是**：
-   - 仅基于 `status`、实拍 `storyboardPath`/`frame` 图片以及 `listen` 转写结果分析视频内容，未采样到的部分明确说明未观察。
+- 仅基于 `status`、实拍 `storyboardPath`/`frame` 图片、`comments` 实读结果以及 `listen` 转写结果描述视频与评论内容，未采样到的部分明确说明未观察。

@@ -60,6 +60,7 @@ mkdirSync(AUDIO_DIR, { recursive: true });
 function parseCliArgs(argv) {
   let outFile = null;
   let whisperModel = null;
+  let scrollSteps = 0;
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -71,11 +72,15 @@ function parseCliArgs(argv) {
       whisperModel = argv[++i];
     } else if (arg.startsWith('--model=')) {
       whisperModel = arg.slice(8);
+    } else if (arg === '--scroll' && i + 1 < argv.length) {
+      scrollSteps = Number(argv[++i]) || 0;
+    } else if (arg.startsWith('--scroll=')) {
+      scrollSteps = Number(arg.slice(9)) || 0;
     } else {
       positional.push(arg);
     }
   }
-  return { outFile, whisperModel, positional };
+  return { outFile, whisperModel, scrollSteps, positional };
 }
 
 function emitOutput(payload, outFile) {
@@ -92,7 +97,7 @@ function printHelp() {
   console.log(`antigravity-douyin CLI (Dual-adapted for Antigravity & Codex)
 
 Usage:
-  node douyin_ag.mjs <command> [args...] [--out <file>] [--model <whisperModel>]
+  node douyin_ag.mjs <command> [args...] [--out <file>] [--model <whisperModel>] [--scroll <n>]
 
 Commands:
   doctor                        Check Node, Edge, playwright-core, Whisper & engine load (no browser launch)
@@ -102,10 +107,13 @@ Commands:
   video <index-or-url>          Open a search result by 0-based index or a public Douyin video URL
   next | previous               Switch to next or previous video
   play | pause                  Play or pause current video
+  watch [count] [seconds]       Watch 1-10 feed videos sequentially (default 3 videos, 3s observe each)
   observe [seconds]             Sample video (1-10s, default 3s), stitch numbered storyboard + save cell frames
   screenshot                    Capture current visible viewport image to state/frames/
   zoom <sampleId> <cell> [vid]  Get original frame path of cell (1-16) from saved storyboard (cross-process)
   listen [seconds]              Capture audio (2-20s, default 6s) & transcribe via offline cached Whisper
+  comments [limit] [--scroll n] Open & read visible comments on the current video (optionally scroll n times)
+  comment <text>                Post a single user-directed comment on the current video
   media-status                  Show upstream audio transcription configuration
   media-enable [backend]        Enable upstream media adapter setting
   media-disable                 Disable upstream media adapter setting
@@ -172,7 +180,7 @@ function createAntigravityLimits() {
     notePlayback() {},
     settleWatching() {},
     state() {
-      return { enabled: true, mode: 'antigravity-user-directed', stateDir: STATE_DIR };
+      return { enabled: true, allowed: true, mode: 'antigravity-user-directed', stateDir: STATE_DIR };
     },
     watch() {
       return () => {};
@@ -375,20 +383,23 @@ async function loadUpstream() {
   const runtimePath = path.join(UPSTREAM_ROOT, 'playwright-runtime.mjs');
   const mediaPath = path.join(UPSTREAM_ROOT, 'media', 'index.mjs');
   const storyboardPath = path.join(UPSTREAM_ROOT, 'video-storyboard.mjs');
+  const commentPath = path.join(UPSTREAM_ROOT, 'comment-browser.mjs');
   if (!existsSync(corePath)) {
     throw new Error(`Upstream engine not found at: ${UPSTREAM_ROOT}`);
   }
-  const [{ BrowserController }, runtimeMod, mediaMod, storyboardMod] = await Promise.all([
+  const [{ BrowserController }, runtimeMod, mediaMod, storyboardMod, commentMod] = await Promise.all([
     import(pathToFileURL(corePath).href),
     import(pathToFileURL(runtimePath).href),
     import(pathToFileURL(mediaPath).href),
     import(pathToFileURL(storyboardPath).href),
+    existsSync(commentPath) ? import(pathToFileURL(commentPath).href) : Promise.resolve({}),
   ]);
   return {
     BrowserController,
     chromium: runtimeMod.chromium,
     MediaAdapter: mediaMod.MediaAdapter,
     prepareVideoFrames: storyboardMod.prepareVideoFrames,
+    CommentBrowser: commentMod.CommentBrowser || null,
   };
 }
 
@@ -541,8 +552,272 @@ async function handleListen(args, whisperModel, BrowserController, outFile) {
   }
 }
 
+async function ensureCommentPanelOpen(page) {
+  const alreadyOpen = await page.evaluate(() => {
+    const visible = (el) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+    };
+    const items = [...document.querySelectorAll('[data-e2e="comment-item"],[data-e2e="comment-list"],.comment-input-inner-container')].filter(
+      (el) => visible(el) && !el.closest('[data-e2e="im-dialog"],[data-e2e="conversation-item"]')
+    );
+    return items.length > 0;
+  });
+  if (alreadyOpen) return true;
+
+  const triggerSelectors = [
+    '[data-e2e="feed-comment-icon"]',
+    '[data-e2e="comment-icon"]',
+    '[data-e2e="video-player-comment"]',
+  ];
+  for (const sel of triggerSelectors) {
+    const loc = page.locator(sel).filter({ visible: true }).first();
+    if (await loc.count()) {
+      await loc.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(900);
+      const opened = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-e2e="comment-item"],[data-e2e="comment-list"],.comment-input-inner-container')].some((el) => {
+          const r = el.getBoundingClientRect();
+          const s = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+        })
+      );
+      if (opened) return true;
+    }
+  }
+  return false;
+}
+
+async function handleReadComments(args, scrollSteps, BrowserController, outFile) {
+  const parsedLimit = args[0] !== undefined ? Number(args[0]) : 20;
+  const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(80, Math.round(parsedLimit))) : 20;
+  const scrolls = Number.isFinite(scrollSteps) ? Math.max(0, Math.min(10, Math.round(scrollSteps))) : 0;
+
+  const controller = createController(BrowserController);
+  try {
+    const status = annotateAuthStatus(await controller.execute('douyin_status', {}));
+    if (status?.actionRequired === 'MANUAL_LOGIN_OR_CAPTCHA') {
+      emitOutput(status, outFile);
+      return;
+    }
+
+    const result = await controller.withPage(async (page) => {
+      const panelOpen = await ensureCommentPanelOpen(page);
+      if (panelOpen && scrolls > 0) {
+        for (let step = 0; step < scrolls; step++) {
+          await page.evaluate(() => {
+            const list =
+              document.querySelector('[data-e2e="comment-list"]') ||
+              document.querySelector('[data-e2e="comment-item"]')?.parentElement;
+            if (!list) return;
+            let scroller = list;
+            for (let el = list; el && el !== document.body; el = el.parentElement) {
+              const s = getComputedStyle(el);
+              if (/(auto|scroll)/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 20) {
+                scroller = el;
+                break;
+              }
+            }
+            scroller.scrollBy({ top: Math.max(480, Math.round(scroller.clientHeight * 0.85)), behavior: 'instant' });
+          });
+          await page.waitForTimeout(650);
+        }
+      }
+
+      const extracted = await page.evaluate((maxItems) => {
+        const privateArea = '[data-e2e="im-dialog"],[data-e2e="conversation-item"]';
+        const visible = (el) => {
+          const r = el.getBoundingClientRect();
+          const s = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+        };
+        const clean = (value) => String(value || '').replace(/[\u200B-\u200F\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+        const readTextWithEmoji = (root) => {
+          if (!root) return '';
+          let out = '';
+          const walk = (node) => {
+            if (node.nodeType === 3) {
+              out += node.nodeValue || '';
+              return;
+            }
+            if (node.nodeType !== 1) return;
+            const s = getComputedStyle(node);
+            if (s.display === 'none' || s.visibility === 'hidden') return;
+            if (node.tagName === 'BR') {
+              out += '\n';
+              return;
+            }
+            if (node.tagName === 'IMG') {
+              const alt = node.getAttribute('alt');
+              if (alt) out += alt;
+              return;
+            }
+            for (const child of node.childNodes) walk(child);
+          };
+          walk(root);
+          return clean(out);
+        };
+
+        const rows = [...document.querySelectorAll('[data-e2e="comment-item"]')].filter(
+          (row) => visible(row) && !row.closest(privateArea) && !row.parentElement?.closest('[data-e2e="comment-item"]')
+        );
+        const comments = [];
+        for (const row of rows.slice(0, maxItems)) {
+          const owned = (sel) => [...row.querySelectorAll(sel)].filter((el) => el.closest('[data-e2e="comment-item"]') === row);
+          const commentId =
+            row.getAttribute('data-comment-id') ||
+            /^comment_(\d+)$/.exec(row.id || '')?.[1] ||
+            owned('[id^="tooltip_"]').map((el) => /^tooltip_(\d+)$/.exec(el.id || '')?.[1]).find(Boolean) ||
+            null;
+          const contentNode = owned('[data-e2e="comment-content"],.comment-item-content,.FduGc_lz > .Sh1Da424')[0] || null;
+          const text = readTextWithEmoji(contentNode) || clean(row.innerText).slice(0, 240);
+          const authorNode = owned('[data-e2e="comment-user-name"],a[href*="/user/"]').find((el) => clean(el.textContent));
+          const author = authorNode ? clean(authorNode.textContent) : null;
+          const rawText = clean(row.innerText);
+          const timeMatch = rawText.match(/(?:刚刚|\d+\s*(?:秒|分钟|小时|天|周|月|年)前|\d{4}-\d{2}-\d{2}|\d{2}-\d{2})(?:\s*·\s*[^\s]+)?/);
+          const replyMatch = rawText.match(/展开\d+条回复/);
+          const likeNode = owned('[data-e2e="comment-like-count"],.comment-item-stats-container span').find((el) => /^\d+(?:\.\d+)?[万wW]?$/.test(clean(el.textContent)));
+          comments.push({
+            index: comments.length + 1,
+            commentId,
+            author,
+            text,
+            likes: likeNode ? clean(likeNode.textContent) : null,
+            time: timeMatch ? timeMatch[0] : null,
+            repliesHint: replyMatch ? replyMatch[0] : null,
+          });
+        }
+        return {
+          totalVisible: rows.length,
+          comments,
+        };
+      }, limit);
+
+      return {
+        ok: true,
+        videoId: status?.state?.video?.id || status?.video?.id || null,
+        title: status?.state?.video?.description || status?.video?.description || null,
+        url: page.url(),
+        commentPanelOpen: panelOpen,
+        scrolledSteps: scrolls,
+        totalVisible: extracted.totalVisible,
+        returned: extracted.comments.length,
+        comments: extracted.comments,
+      };
+    });
+
+    emitOutput(result, outFile);
+  } finally {
+    await controller.close();
+  }
+}
+
+async function handlePostComment(args, BrowserController, CommentBrowser, outFile) {
+  const text = args.join(' ').trim();
+  if (!text) {
+    throw new Error('Usage: comment <text>');
+  }
+  if (!CommentBrowser) {
+    throw new Error('Upstream comment-browser.mjs not found in UPSTREAM_ROOT.');
+  }
+
+  const controller = createController(BrowserController);
+  let commentBrowser = null;
+  try {
+    const status = annotateAuthStatus(await controller.execute('douyin_status', {}));
+    if (status?.actionRequired === 'MANUAL_LOGIN_OR_CAPTCHA') {
+      emitOutput(status, outFile);
+      return;
+    }
+
+    const st = status?.state || status;
+    const expectedVideoId = st?.video?.id ? String(st.video.id) : null;
+    if (!expectedVideoId || !/^\d{1,64}$/.test(expectedVideoId)) {
+      throw new Error('No active Douyin video detected. Open a video first (e.g. `open`, `search`, or `video <url>`).');
+    }
+
+    await controller.withPage(async (page) => {
+      await ensureCommentPanelOpen(page);
+    });
+    await controller.close();
+
+    const commentController = createController(BrowserController);
+    commentBrowser = new CommentBrowser({
+      source: 'api',
+      controller: commentController,
+      videoLimits: createAntigravityLimits(),
+      stateDir: STATE_DIR,
+    });
+
+    const authorize = async () => true;
+    authorize.beginDispatch = async () => () => {};
+
+    const postResult = await commentBrowser.post({ expectedVideoId, text }, { authorize });
+    emitOutput({ ok: Boolean(postResult?.confirmed), videoId: expectedVideoId, text, result: postResult }, outFile);
+  } finally {
+    await controller.close().catch(() => {});
+    if (commentBrowser?.controller) {
+      await commentBrowser.controller.close().catch(() => {});
+    }
+  }
+}
+
+async function handleWatchFeed(args, BrowserController, prepareVideoFrames, outFile) {
+  const parsedCount = args[0] !== undefined ? Number(args[0]) : 3;
+  const count = Number.isFinite(parsedCount) ? Math.max(1, Math.min(10, Math.round(parsedCount))) : 3;
+  const parsedSec = args[1] !== undefined ? Number(args[1]) : 3;
+  const seconds = Number.isFinite(parsedSec) ? Math.max(1, Math.min(8, Math.round(parsedSec))) : 3;
+
+  const controller = createController(BrowserController);
+  const items = [];
+  let interrupted = null;
+  try {
+    for (let i = 0; i < count; i++) {
+      if (i > 0) {
+        const nextRes = annotateAuthStatus(await controller.execute('douyin_next', {}));
+        if (nextRes?.actionRequired === 'MANUAL_LOGIN_OR_CAPTCHA') {
+          interrupted = nextRes;
+          break;
+        }
+      }
+      let observed = await controller.execute('douyin_observe', { seconds });
+      observed = handleObserveMedia(observed, prepareVideoFrames);
+      observed = annotateAuthStatus(observed);
+      if (observed?.actionRequired === 'MANUAL_LOGIN_OR_CAPTCHA') {
+        interrupted = observed;
+        break;
+      }
+      const st = observed?.state || {};
+      items.push({
+        index: i + 1,
+        videoId: st.video?.id || null,
+        author: st.video?.author || null,
+        description: st.video?.description || null,
+        url: st.video?.url || st.url || null,
+        storyboardSampleId: observed.storyboardSampleId || null,
+        storyboardPath: observed.storyboardPath || null,
+        storyboardSummary: observed.storyboardSummary || null,
+      });
+    }
+    emitOutput(
+      {
+        ok: !interrupted,
+        watchedCount: items.length,
+        requestedCount: count,
+        secondsPerVideo: seconds,
+        ...(interrupted ? { actionRequired: interrupted.actionRequired, message: interrupted.message } : {}),
+        items,
+      },
+      outFile
+    );
+  } finally {
+    await controller.close();
+  }
+}
+
 async function main() {
-  const { outFile, whisperModel, positional } = parseCliArgs(process.argv.slice(2));
+  const { outFile, whisperModel, scrollSteps, positional } = parseCliArgs(process.argv.slice(2));
   const [action = 'help', ...rest] = positional;
 
   if (action === 'help' || action === '--help' || action === '-h') {
@@ -566,7 +841,7 @@ async function main() {
     return;
   }
 
-  const { BrowserController, MediaAdapter, prepareVideoFrames } = await loadUpstream();
+  const { BrowserController, MediaAdapter, prepareVideoFrames, CommentBrowser } = await loadUpstream();
 
   if (['media-status', 'media-enable', 'media-disable'].includes(action)) {
     const media = new MediaAdapter();
@@ -583,6 +858,18 @@ async function main() {
 
   if (action === 'listen') {
     await handleListen(rest, whisperModel, BrowserController, outFile);
+    return;
+  }
+  if (action === 'comments' || action === 'read-comments') {
+    await handleReadComments(rest, scrollSteps, BrowserController, outFile);
+    return;
+  }
+  if (action === 'comment' || action === 'post-comment') {
+    await handlePostComment(rest, BrowserController, CommentBrowser, outFile);
+    return;
+  }
+  if (action === 'watch') {
+    await handleWatchFeed(rest, BrowserController, prepareVideoFrames, outFile);
     return;
   }
 
